@@ -97,12 +97,15 @@ def summarize_route_risk(checkpoints: list[dict[str, Any]], total_miles: float) 
     weighted_risk_sum = 0.0
     total_segment_miles = 0.0
     max_risk_score = 1
+    worst_milepost: float | None = None
     load_rules_triggered: list[str] = []
 
     for cp in checkpoints:
         seg = float(cp.get("segment_miles", 0.0))
         risk = cp["risk"]["overall_risk"]
         score = int(cp["risk"]["risk_score"])
+        if score > max_risk_score or (worst_milepost is None and score == max_risk_score):
+            worst_milepost = cp.get("milepost")
         max_risk_score = max(max_risk_score, score)
         weighted_risk_sum += score * seg
         total_segment_miles += seg
@@ -134,29 +137,32 @@ def summarize_route_risk(checkpoints: list[dict[str, Any]], total_miles: float) 
         "avg_risk": round(avg_risk, 2),
         "max_risk": SCORE_TO_RISK[max_risk_score],
         "max_risk_score": max_risk_score,
+        "worst_milepost": worst_milepost,
         "load_rules_triggered": load_rules_triggered,
     }
 
 
-def rank_routes(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def route_sort_key(route: dict[str, Any]) -> tuple[float, float, float, float, float]:
+    """Sort key implementing the recommendation priority (lower is better).
+
+    The brief lists: fewest Severe miles, fewest High miles, lowest average risk,
+    shortest time. "No Travel" is strictly worse than Severe, so No Travel miles act
+    as a safety gate in front of that list - a route we are told not to drive is never
+    recommended over one we are allowed to drive.
     """
-    Rank routes according to recommendation priority:
-    0. Avoid No Travel miles (safety gate)
-    1. Fewest Severe miles
-    2. Fewest High miles
-    3. Lowest average risk
-    4. Shortest travel time
-    """
-    sorted_routes = sorted(
-        routes,
-        key=lambda r: (
-            r["summary"]["no_travel_miles"],
-            r["summary"]["severe_miles"],
-            r["summary"]["high_miles"],
-            r["summary"]["avg_risk"],
-            r["duration_seconds"],
-        ),
+    s = route["summary"]
+    return (
+        s["no_travel_miles"],
+        s["severe_miles"],
+        s["high_miles"],
+        s["avg_risk"],
+        route["duration_seconds"],
     )
+
+
+def rank_routes(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rank routes by `route_sort_key` and attach rank / recommendation text."""
+    sorted_routes = sorted(routes, key=route_sort_key)
 
     for idx, route in enumerate(sorted_routes):
         route["rank"] = idx + 1
@@ -165,17 +171,21 @@ def rank_routes(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if idx == 0:
             if s["no_travel_miles"] > 0:
                 route["recommendation_reason"] = (
-                    f"Best available option, but contains {s['no_travel_miles']} No Travel mi — delay departure or reroute."
+                    f"Best available option, but it still contains {s['no_travel_miles']} No Travel mi - "
+                    "consider delaying departure."
                 )
             else:
-                route["recommendation_reason"] = (
+                runner_up = sorted_routes[1] if len(sorted_routes) > 1 else None
+                reason = (
                     f"{s['severe_miles']} Severe mi, {s['high_miles']} High mi, "
                     f"avg risk {s['avg_risk']:.2f}, {route['duration_text']} travel time."
                 )
+                if runner_up is not None and route_sort_key(runner_up)[:4] == route_sort_key(route)[:4]:
+                    reason = "Equal weather risk to the alternatives and the quickest. " + reason
+                route["recommendation_reason"] = reason
         else:
             route["recommendation_reason"] = (
                 f"Ranked #{idx + 1}: {s['no_travel_miles']} No Travel mi, "
                 f"{s['severe_miles']} Severe mi, {s['high_miles']} High mi, avg risk {s['avg_risk']:.2f}."
             )
-
     return sorted_routes

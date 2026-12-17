@@ -1,15 +1,47 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Flame, Pause, Play } from "lucide-react";
 import L from "../utils/leafletSetup";
-import { HeatLayer } from "leaflet.heat";
-import { formatEta, getRiskStyle, RISK_COLORS } from "../utils/riskStyles";
+import { ValueHeatLayer } from "../utils/ValueHeatLayer";
+import { escapeHtml } from "../utils/escape";
+import { formatEta, getRiskStyle, metricLevel, RISK_COLORS } from "../utils/riskStyles";
 
 const METRICS = [
-  { id: "risk", label: "Risk" },
-  { id: "wind", label: "Wind (mph)" },
-  { id: "rain", label: "Rain (in/hr)" },
-  { id: "snow", label: "Snow (in/hr)" },
+  { id: "risk", label: "Risk", unit: "" },
+  { id: "wind", label: "Wind", unit: "mph", frame: 0 },
+  { id: "rain", label: "Rain", unit: "in/hr", frame: 1 },
+  { id: "snow", label: "Snow", unit: "in/hr", frame: 2 },
 ];
+const RISK_FRAME = 3;
+const PLAY_INTERVAL_MS = 450;
+
+function checkpointPopup(cp, routeName) {
+  const wx = cp.weather;
+  const level = cp.risk.overall_risk;
+  const color = getRiskStyle(level).hex;
+  const rule = cp.risk.load_rule_applied
+    ? `<div class="popup-rule"><strong>Load rule:</strong> ${escapeHtml(cp.risk.load_rule_applied)}</div>`
+    : "";
+  const note = cp.forecast_extrapolated
+    ? `<div class="popup-note">Beyond forecast window - last available hour used.</div>`
+    : "";
+  return `
+    <div class="popup">
+      <div class="popup-top">
+        <strong>Mile ${escapeHtml(cp.milepost)}</strong>
+        <span class="popup-pill" style="background:${color}">${escapeHtml(level)}</span>
+      </div>
+      <div class="popup-route">${escapeHtml(routeName)}</div>
+      <div class="popup-eta">ETA <strong>${escapeHtml(formatEta(cp.eta_iso))}</strong></div>
+      <div class="popup-grid">
+        <div>Wind <strong>${escapeHtml(wx.wind_mph)} mph</strong></div>
+        <div>Gusts <strong>${escapeHtml(wx.gust_mph)} mph</strong></div>
+        <div>Rain <strong>${escapeHtml(wx.rain_in_hr)} in/hr</strong></div>
+        <div>Snow <strong>${escapeHtml(wx.snow_in_hr)} in/hr</strong></div>
+        <div>Temp <strong>${wx.temp_f !== null ? `${escapeHtml(wx.temp_f)}°F` : "—"}</strong></div>
+      </div>
+      ${rule}${note}
+    </div>`;
+}
 
 export default function RouteMap({
   origin,
@@ -20,13 +52,14 @@ export default function RouteMap({
   heatmap,
   focusedCheckpoint,
 }) {
-  const mapContainerRef = useRef(null);
+  const containerRef = useRef(null);
   const mapRef = useRef(null);
-  const routesLayerRef = useRef(null);
-  const checkpointsLayerRef = useRef(null);
-  const markersLayerRef = useRef(null);
+  const routeLayerRef = useRef(null);
+  const checkpointLayerRef = useRef(null);
+  const markerLayerRef = useRef(null);
   const heatLayerRef = useRef(null);
-  const cpMarkerMapRef = useRef({});
+  const cpMarkersRef = useRef(new Map());
+  const onSelectRef = useRef(onSelectRoute);
 
   const [forecastHour, setForecastHour] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -40,25 +73,27 @@ export default function RouteMap({
     setIsPlaying(false);
   }
 
-  // Initialize Leaflet map once
   useEffect(() => {
-    if (mapRef.current) return;
+    onSelectRef.current = onSelectRoute;
+  }, [onSelectRoute]);
 
-    const map = L.map(mapContainerRef.current, {
-      center: [39.8283, -98.5795],
-      zoom: 4,
-      zoomControl: true,
-    });
+  const selectedRoute = useMemo(
+    () => routes?.find((r) => r.id === selectedRouteId) ?? null,
+    [routes, selectedRouteId],
+  );
 
+  // ---- map lifecycle (once) ------------------------------------------------
+  useEffect(() => {
+    const map = L.map(containerRef.current, { center: [39.8283, -98.5795], zoom: 4, preferCanvas: true });
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       maxZoom: 19,
     }).addTo(map);
 
-    routesLayerRef.current = L.layerGroup().addTo(map);
-    checkpointsLayerRef.current = L.layerGroup().addTo(map);
-    markersLayerRef.current = L.layerGroup().addTo(map);
-
+    routeLayerRef.current = L.layerGroup().addTo(map);
+    checkpointLayerRef.current = L.layerGroup().addTo(map);
+    markerLayerRef.current = L.layerGroup().addTo(map);
+    heatLayerRef.current = new ValueHeatLayer();
     mapRef.current = map;
 
     return () => {
@@ -67,200 +102,156 @@ export default function RouteMap({
     };
   }, []);
 
+<<<<<<< HEAD
   // Play/pause 0-48h animation
+=======
+  // ---- new trip: reset slider (derived-state pattern, no effect needed) -------
+  const [seenHeatmap, setSeenHeatmap] = useState(heatmap);
+  if (heatmap !== seenHeatmap) {
+    setSeenHeatmap(heatmap);
+    setForecastHour(0);
+    setIsPlaying(false);
+  }
+
+  // ---- fit the map when a new trip arrives (not on every route click) ----------
+
+>>>>>>> 21c67e6bbb75d809c20a116576f10316f3108db5
   useEffect(() => {
-    if (!isPlaying) return;
-    const timer = setInterval(() => {
-      setForecastHour((prev) => (prev >= 48 ? 0 : prev + 1));
-    }, 450);
+    const map = mapRef.current;
+    if (!map || !routes?.length) return;
+    const bounds = L.latLngBounds([]);
+    routes.forEach((r) => r.geometry.forEach((p) => bounds.extend(p)));
+    if (bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50] });
+  }, [routes]);
+
+  // ---- play / pause ----------------------------------------------------------
+  const hourCount = heatmap?.hour_count ?? 49;
+  useEffect(() => {
+    if (!isPlaying) return undefined;
+    const timer = setInterval(() => setForecastHour((h) => (h + 1 >= hourCount ? 0 : h + 1)), PLAY_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [isPlaying]);
+  }, [isPlaying, hourCount]);
 
-  // Render routes, origin/destination markers, and fit bounds
+  // ---- routes (risk-coloured for the selected one) + A/B pins -----------------
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
+    const layer = routeLayerRef.current;
+    const pins = markerLayerRef.current;
+    layer.clearLayers();
+    pins.clearLayers();
+    if (!routes?.length) return;
 
-    routesLayerRef.current.clearLayers();
-    markersLayerRef.current.clearLayers();
-
-    if (!routes || routes.length === 0) return;
-
-    const allBounds = L.latLngBounds([]);
-
-    // Draw unselected routes first, then selected route on top
-    const ordered = [...routes].sort((a, b) =>
-      a.id === selectedRouteId ? 1 : b.id === selectedRouteId ? -1 : 0
-    );
-
-    ordered.forEach((route) => {
-      const isSelected = route.id === selectedRouteId;
-      const poly = L.polyline(route.geometry, {
-        color: isSelected ? "#2563eb" : "#64748b",
-        weight: isSelected ? 6 : 4,
-        opacity: isSelected ? 0.92 : 0.55,
-        dashArray: isSelected ? null : "7, 7",
-      });
-
-      poly.on("click", () => onSelectRoute(route.id));
+    const addInteractions = (poly, route) => {
+      poly.on("click", () => onSelectRef.current(route.id));
       poly.bindTooltip(
-        `<strong>${route.name}</strong><br/>${route.duration_text} • ${route.distance_miles} mi`,
-        { sticky: true }
+        `<strong>${escapeHtml(route.name)}</strong><br/>${escapeHtml(route.duration_text)} • ${escapeHtml(route.distance_miles)} mi`,
+        { sticky: true },
       );
-      poly.addTo(routesLayerRef.current);
-      allBounds.extend(poly.getBounds());
-    });
+    };
 
-    if (origin) {
-      const originIcon = L.divIcon({
-        className: "custom-pin origin-pin",
-        html: "<span>A</span>",
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
+    // Unselected first (muted, dashed), selected on top.
+    routes
+      .filter((r) => r.id !== selectedRouteId)
+      .forEach((route) => {
+        const poly = L.polyline(route.geometry, { color: "#64748b", weight: 4, opacity: 0.6, dashArray: "7 7" });
+        addInteractions(poly, route);
+        poly.addTo(layer);
       });
-      L.marker([origin.lat, origin.lon], { icon: originIcon })
-        .bindPopup(`<strong>Origin</strong><br/>${origin.display_name}`)
-        .addTo(markersLayerRef.current);
-    }
 
-    if (destination) {
-      const destIcon = L.divIcon({
-        className: "custom-pin dest-pin",
-        html: "<span>B</span>",
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
+    if (selectedRoute) {
+      // White casing + coloured segments so the risk of each stretch reads at a glance.
+      L.polyline(selectedRoute.geometry, { color: "#ffffff", weight: 10, opacity: 0.95, interactive: false }).addTo(layer);
+      const segments = selectedRoute.segments?.length
+        ? selectedRoute.segments
+        : [{ risk: "Low", coords: selectedRoute.geometry }];
+      segments.forEach((seg) => {
+        const poly = L.polyline(seg.coords, {
+          color: getRiskStyle(seg.risk).hex,
+          weight: 6,
+          opacity: 0.95,
+          lineCap: "butt",
+        });
+        addInteractions(poly, selectedRoute);
+        poly.addTo(layer);
       });
-      L.marker([destination.lat, destination.lon], { icon: destIcon })
-        .bindPopup(`<strong>Destination</strong><br/>${destination.display_name}`)
-        .addTo(markersLayerRef.current);
     }
 
-    if (allBounds.isValid()) {
-      map.fitBounds(allBounds, { padding: [45, 45] });
-    }
-  }, [routes, selectedRouteId, origin, destination, onSelectRoute]);
+    const pin = (cls, label, point, title) =>
+      L.marker([point.lat, point.lon], {
+        icon: L.divIcon({ className: `custom-pin ${cls}`, html: `<span>${label}</span>`, iconSize: [28, 28], iconAnchor: [14, 14] }),
+        keyboard: false,
+      })
+        .bindPopup(`<strong>${title}</strong><br/>${escapeHtml(point.display_name)}`)
+        .addTo(pins);
+    if (origin) pin("origin-pin", "A", origin, "Origin");
+    if (destination) pin("dest-pin", "B", destination, "Destination");
+  }, [routes, selectedRoute, selectedRouteId, origin, destination]);
 
-  // Render checkpoints for selected route
+  // ---- checkpoints: full markers on the selected route, small dots on the others
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
+    const layer = checkpointLayerRef.current;
+    layer.clearLayers();
+    cpMarkersRef.current = new Map();
+    if (!routes?.length) return;
 
-    checkpointsLayerRef.current.clearLayers();
-    cpMarkerMapRef.current = {};
-
-    const activeRoute = routes?.find((r) => r.id === selectedRouteId);
-    if (!activeRoute || !activeRoute.checkpoints) return;
-
-    activeRoute.checkpoints.forEach((cp) => {
-      const riskLevel = cp.risk.overall_risk;
-      const color = getRiskStyle(riskLevel).hex;
-      const marker = L.circleMarker([cp.lat, cp.lon], {
-        radius: riskLevel === "Severe" || riskLevel === "No Travel" ? 8 : 6,
-        fillColor: color,
-        color: "#ffffff",
-        weight: 2,
-        opacity: 1,
-        fillOpacity: 0.95,
+    routes.forEach((route) => {
+      const active = route.id === selectedRouteId;
+      route.checkpoints?.forEach((cp) => {
+        const level = cp.risk.overall_risk;
+        const severe = level === "Severe" || level === "No Travel";
+        const marker = L.circleMarker([cp.lat, cp.lon], {
+          radius: active ? (severe ? 8 : 6) : 3,
+          fillColor: getRiskStyle(level).hex,
+          color: "#ffffff",
+          weight: active ? 2 : 1,
+          fillOpacity: active ? 0.95 : 0.7,
+        });
+        marker.bindPopup(checkpointPopup(cp, route.name));
+        marker.addTo(layer);
+        if (active) cpMarkersRef.current.set(cp.index, marker);
       });
-
-      const wx = cp.weather;
-      const ruleHtml = cp.risk.load_rule_applied
-        ? `<div style="margin-top:6px;padding:4px 6px;background:#fef2f2;border:1px solid #fecaca;border-radius:4px;color:#991b1b;font-size:11px;"><strong>Load Rule:</strong> ${cp.risk.load_rule_applied}</div>`
-        : "";
-
-      marker.bindPopup(`
-        <div style="min-width:200px;font-family:system-ui,sans-serif;font-size:12px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <strong>Mile ${cp.milepost}</strong>
-            <span style="padding:2px 8px;border-radius:999px;background:${color};color:#fff;font-weight:600;font-size:11px;">
-              ${riskLevel}
-            </span>
-          </div>
-          <div style="color:#475569;margin-bottom:6px;">ETA: <strong>${formatEta(cp.eta_iso)}</strong></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-            <div>Wind: <strong>${wx.wind_mph} mph</strong></div>
-            <div>Rain: <strong>${wx.rain_in_hr} in/hr</strong></div>
-            <div>Snow: <strong>${wx.snow_in_hr} in/hr</strong></div>
-            <div>Temp: <strong>${wx.temp_f !== null ? `${wx.temp_f}°F` : "—"}</strong></div>
-          </div>
-          ${ruleHtml}
-        </div>
-      `);
-
-      marker.addTo(checkpointsLayerRef.current);
-      cpMarkerMapRef.current[cp.index] = marker;
     });
   }, [routes, selectedRouteId]);
 
-  // Focus checkpoint when clicked from table
+  // ---- focus a checkpoint chosen from the table ------------------------------
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !focusedCheckpoint) return;
-    map.setView([focusedCheckpoint.lat, focusedCheckpoint.lon], Math.max(map.getZoom(), 8), {
-      animate: true,
-    });
-    const marker = cpMarkerMapRef.current[focusedCheckpoint.index];
-    if (marker) {
-      marker.openPopup();
-    }
+    map.setView([focusedCheckpoint.lat, focusedCheckpoint.lon], Math.max(map.getZoom(), 8), { animate: true });
+    cpMarkersRef.current.get(focusedCheckpoint.index)?.openPopup();
   }, [focusedCheckpoint]);
 
-  // Render/update corridor weather heatmap for forecastHour (0..48)
+  // ---- heatmap: attach / detach, points, then per-hour levels -----------------
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    const layer = heatLayerRef.current;
+    if (!map || !layer) return;
+    const wanted = showHeatmap && heatmap?.points?.length > 0;
+    if (wanted && !map.hasLayer(layer)) layer.addTo(map);
+    if (!wanted && map.hasLayer(layer)) map.removeLayer(layer);
+    if (wanted) layer.setPoints(heatmap.points);
+  }, [heatmap, showHeatmap]);
 
-    if (!showHeatmap || !heatmap || !heatmap.points || heatmap.points.length === 0) {
-      if (heatLayerRef.current) {
-        map.removeLayer(heatLayerRef.current);
-        heatLayerRef.current = null;
-      }
-      return;
-    }
-
-    const heatData = heatmap.points.map((pt) => {
-      const h = pt.hours[forecastHour] || pt.hours[0];
-      let intensity = 0.2;
-      if (heatMetric === "risk") {
-        // Scale 1..5 -> 0.18..1.0
-        intensity = 0.18 + ((h.k - 1) / 4) * 0.82;
-      } else if (heatMetric === "wind") {
-        intensity = Math.max(0.12, Math.min(1.0, h.w / 55));
-      } else if (heatMetric === "rain") {
-        intensity = Math.max(0.08, Math.min(1.0, h.r / 0.8));
-      } else if (heatMetric === "snow") {
-        intensity = Math.max(0.08, Math.min(1.0, h.s / 2.5));
-      }
-      return [pt.lat, pt.lon, intensity];
+  useEffect(() => {
+    const layer = heatLayerRef.current;
+    const map = mapRef.current;
+    if (!layer || !map?.hasLayer(layer) || !heatmap?.points) return;
+    const metric = METRICS.find((m) => m.id === heatMetric);
+    const levels = heatmap.points.map((pt) => {
+      const frame = pt.frames[Math.min(forecastHour, pt.frames.length - 1)];
+      return heatMetric === "risk" ? frame[RISK_FRAME] : metricLevel(heatMetric, frame[metric.frame]);
     });
+    layer.setLevels(levels);
+  }, [heatmap, forecastHour, heatMetric, showHeatmap]);
 
-    if (heatLayerRef.current) {
-      heatLayerRef.current.setLatLngs(heatData);
-    } else {
-      heatLayerRef.current = new HeatLayer(heatData, {
-        radius: 36,
-        blur: 26,
-        maxZoom: 10,
-        max: 1.0,
-        gradient: {
-          0.15: "#10b981",
-          0.4: "#f59e0b",
-          0.65: "#f97316",
-          0.85: "#ef4444",
-          1.0: "#7e22ce",
-        },
-      }).addTo(map);
-    }
-  }, [heatmap, forecastHour, showHeatmap, heatMetric]);
-
-  const currentHourMeta = heatmap?.hours?.[forecastHour];
+  // ---- slider presentation ---------------------------------------------------
+  const hourDate = heatmap ? new Date(new Date(heatmap.start_iso).getTime() + forecastHour * 3_600_000) : null;
+  const tripPct = selectedRoute ? Math.min(100, (selectedRoute.duration_seconds / 3600 / (hourCount - 1)) * 100) : 0;
 
   return (
     <div className="map-wrapper">
-      <div ref={mapContainerRef} className="leaflet-container-el" />
+      <div ref={containerRef} className="leaflet-container-el" aria-label="Route map" />
 
-      {/* Risk Legend */}
-      <div className="map-legend">
+      <div className="map-legend" aria-label="Risk legend">
         {Object.entries(RISK_COLORS).map(([label, style]) => (
           <div key={label} className="legend-item">
             <span className="legend-dot" style={{ backgroundColor: style.hex }} />
@@ -269,26 +260,26 @@ export default function RouteMap({
         ))}
       </div>
 
-      {/* 0-48 Hour Corridor Heatmap Slider */}
-      {heatmap && heatmap.points && heatmap.points.length > 0 && (
+      {heatmap?.points?.length > 0 && (
         <div className="heatmap-controls">
           <div className="heatmap-header">
             <div className="heatmap-title">
               <button
                 type="button"
                 className={`heat-toggle ${showHeatmap ? "active" : ""}`}
+                aria-pressed={showHeatmap}
                 onClick={() => setShowHeatmap((v) => !v)}
               >
                 <Flame size={14} />
                 {showHeatmap ? "Heatmap On" : "Heatmap Off"}
               </button>
-
-              <div className="metric-pills">
+              <div className="metric-pills" role="group" aria-label="Heatmap metric">
                 {METRICS.map((m) => (
                   <button
                     key={m.id}
                     type="button"
                     className={`metric-pill ${heatMetric === m.id ? "active" : ""}`}
+                    aria-pressed={heatMetric === m.id}
                     onClick={() => setHeatMetric(m.id)}
                   >
                     {m.label}
@@ -296,10 +287,9 @@ export default function RouteMap({
                 ))}
               </div>
             </div>
-
             <div className="forecast-time">
               <span className="hour-badge">T+{forecastHour}h</span>
-              <span>{formatEta(currentHourMeta?.timestamp_iso)}</span>
+              <span>{hourDate ? formatEta(hourDate.toISOString()) : ""}</span>
             </div>
           </div>
 
@@ -308,7 +298,7 @@ export default function RouteMap({
               type="button"
               className="play-btn"
               onClick={() => setIsPlaying((p) => !p)}
-              title={isPlaying ? "Pause 48h forecast" : "Play 48h forecast"}
+              aria-label={isPlaying ? "Pause forecast animation" : "Play forecast animation"}
             >
               {isPlaying ? <Pause size={15} /> : <Play size={15} />}
             </button>
@@ -316,16 +306,22 @@ export default function RouteMap({
             <input
               type="range"
               min="0"
-              max="48"
+              max={hourCount - 1}
               step="1"
               value={forecastHour}
+              aria-label="Forecast hour"
+              style={{ "--trip-pct": `${tripPct}%` }}
               onChange={(e) => {
                 setIsPlaying(false);
                 setForecastHour(Number(e.target.value));
               }}
               className="forecast-slider"
             />
-            <span className="slider-bound">48h</span>
+            <span className="slider-bound">{hourCount - 1}h</span>
+          </div>
+          <div className="slider-hint">
+            {selectedRoute ? "Highlighted track = hours you'd be on the road. " : ""}
+            T+0 is your departure; colours use the same thresholds as the risk table.
           </div>
         </div>
       )}
