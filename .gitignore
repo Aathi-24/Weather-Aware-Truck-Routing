@@ -1,22 +1,13 @@
-<<<<<<< HEAD
 # Python / Django
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 *.sqlite3
+backend/staticfiles/
 .env
 
 # Node / React
 node_modules/
-=======
-.venv/
-venv/
-__pycache__/
-*.pyc
-.env
-backend/db.sqlite3
-backend/staticfiles/
-frontend/node_modules/
->>>>>>> 21c67e6bbb75d809c20a116576f10316f3108db5
 frontend/dist/
 .DS_Store

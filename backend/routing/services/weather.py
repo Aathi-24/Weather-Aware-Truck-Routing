@@ -1,8 +1,3 @@
-<<<<<<< HEAD
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from typing import Any
-=======
 """Weather: Open-Meteo hourly forecasts, per-checkpoint risk, departure scan and corridor heatmap."""
 import logging
 import math
@@ -10,7 +5,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
->>>>>>> 21c67e6bbb75d809c20a116576f10316f3108db5
 
 import requests
 from django.conf import settings
@@ -21,28 +15,33 @@ from .risk_engine import evaluate_checkpoint_risk, route_sort_key, summarize_rou
 
 logger = logging.getLogger(__name__)
 
-BATCH_SIZE = 40
-MAX_WORKERS = 4
+BATCH_SIZE = 100
+MAX_WORKERS = 2
 MAX_FORECAST_DAYS = 16
 HOURLY_VARS = "wind_speed_10m,wind_gusts_10m,rain,showers,snowfall,temperature_2m,weather_code"
 HEATMAP_HOURS = 48
 SCAN_STEP_HOURS = 2
 SCAN_SPAN_HOURS = 24
+MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_NO_HEADERS = {"User-Agent": "RigWeather/1.0 (https://github.com/rigweather)"}
 
 Coord = tuple[float, float]
 Forecasts = dict[Coord, dict[str, Any]]
 
 
 class WeatherError(Exception):
-    pass
+    def __init__(self, message: str, rate_limited: bool = False, retry_after: float = 0.0):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+        self.retry_after = retry_after
 
 
 # --------------------------------------------------------------------------- #
 # Fetching
 # --------------------------------------------------------------------------- #
 def snap(lat: float, lon: float) -> Coord:
-    """Forecast grid cells are ~11 km wide, so ~1 km snapping loses nothing and lets us dedupe/cache."""
-    return round(lat, 2), round(lon, 2)
+    """Snap to a ~0.25 deg (~17 mi) grid to deduplicate checkpoints and avoid API rate limits."""
+    return round(lat * 4.0) / 4.0, round(lon * 4.0) / 4.0
 
 
 def forecast_days_for(end_dt: datetime, now: datetime | None = None) -> int:
@@ -65,9 +64,10 @@ def _fetch_chunk(chunk: list[Coord], days: int) -> list[dict[str, Any]]:
     last_error = "unknown error"
     for attempt in range(3):
         try:
-            resp = requests.get(settings.ROUTING["OPEN_METEO_URL"], params=params, timeout=25)
+            resp = requests.get(settings.ROUTING["OPEN_METEO_URL"], params=params, timeout=20)
         except requests.RequestException as exc:
             last_error = str(exc)
+            delay = 1.0 * (attempt + 1)
         else:
             if resp.ok:
                 payload = resp.json()
@@ -76,14 +76,113 @@ def _fetch_chunk(chunk: list[Coord], days: int) -> list[dict[str, Any]]:
                     raise WeatherError("Weather service returned an unexpected number of locations.")
                 return data
             last_error = f"HTTP {resp.status_code}"
-            if resp.status_code < 500 and resp.status_code != 429:
+            if resp.status_code == 429:
+                retry_raw = resp.headers.get("Retry-After")
+                try:
+                    retry_after = float(retry_raw) if retry_raw else 0.0
+                except ValueError:
+                    retry_after = 0.0
+                if retry_after > 10.0:
+                    raise WeatherError(
+                        f"Weather service rate-limited ({last_error}).",
+                        rate_limited=True,
+                        retry_after=retry_after,
+                    )
+                delay = min(5.0, retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
+            elif resp.status_code >= 500:
+                delay = 1.0 * (attempt + 1)
+            else:
                 break  # a client error will not fix itself
-        time.sleep(0.6 * (attempt + 1))
-    raise WeatherError(f"Weather service unavailable ({last_error}). Please try again shortly.")
+        time.sleep(delay)
+    raise WeatherError(
+        f"Weather service unavailable ({last_error}). Please try again shortly.",
+        rate_limited=("429" in last_error),
+    )
+
+
+def _fetch_met_no_point(coord: Coord) -> dict[str, Any]:
+    """Fetch forecast from MET Norway (keyless global fallback) and convert to Open-Meteo shape."""
+    resp = requests.get(
+        MET_NO_URL,
+        params={"lat": f"{coord[0]:.2f}", "lon": f"{coord[1]:.2f}"},
+        headers=MET_NO_HEADERS,
+        timeout=15,
+    )
+    if not resp.ok:
+        raise WeatherError(f"Fallback weather service returned HTTP {resp.status_code}.")
+    payload = resp.json()
+    series = payload.get("properties", {}).get("timeseries", [])
+    times: list[str] = []
+    winds: list[float] = []
+    gusts: list[float] = []
+    rains: list[float] = []
+    snows: list[float] = []
+    temps: list[float | None] = []
+    codes: list[int] = []
+
+    for entry in series:
+        times.append(entry["time"].replace("Z", "+00:00")[:16])
+        data = entry.get("data", {})
+        inst = data.get("instant", {}).get("details", {})
+        wind_ms = float(inst.get("wind_speed") or 0.0)
+        gust_ms = float(inst.get("wind_speed_of_gust") or wind_ms)
+        temp_c = inst.get("air_temperature")
+
+        next_1h = data.get("next_1_hours") or {}
+        next_6h = data.get("next_6_hours") or {}
+        if next_1h:
+            precip_mm = float(next_1h.get("details", {}).get("precipitation_amount") or 0.0)
+            symbol = str(next_1h.get("summary", {}).get("symbol_code") or "")
+        elif next_6h:
+            precip_mm = float(next_6h.get("details", {}).get("precipitation_amount") or 0.0) / 6.0
+            symbol = str(next_6h.get("summary", {}).get("symbol_code") or "")
+        else:
+            precip_mm = 0.0
+            symbol = ""
+
+        precip_in = precip_mm / 25.4
+        is_snow = "snow" in symbol or (temp_c is not None and float(temp_c) <= 0.5 and "rain" not in symbol)
+        if is_snow:
+            rains.append(0.0)
+            snows.append(round(precip_in * 10.0, 3))  # 10:1 snow-to-liquid ratio
+        else:
+            rains.append(round(precip_in, 3))
+            snows.append(0.0)
+
+        winds.append(round(wind_ms * 2.23694, 1))
+        gusts.append(round(gust_ms * 2.23694, 1))
+        temps.append(round(float(temp_c) * 9.0 / 5.0 + 32.0, 1) if temp_c is not None else None)
+        codes.append(0)
+
+    return {
+        "hourly_units": {"snowfall": "inch"},
+        "hourly": {
+            "time": times,
+            "wind_speed_10m": winds,
+            "wind_gusts_10m": gusts,
+            "rain": rains,
+            "showers": [0.0] * len(times),
+            "snowfall": snows,
+            "temperature_2m": temps,
+            "weather_code": codes,
+        },
+    }
+
+
+def _fetch_met_no_batch(coords: list[Coord]) -> list[dict[str, Any]]:
+    """Fetch fallback forecasts on a ~0.5 deg grid in parallel."""
+    coarse_map: dict[Coord, Coord] = {
+        c: (round(c[0] * 2.0) / 2.0, round(c[1] * 2.0) / 2.0) for c in coords
+    }
+    unique_coarse = list(dict.fromkeys(coarse_map.values()))
+    with ThreadPoolExecutor(max_workers=min(6, len(unique_coarse))) as pool:
+        coarse_results = list(pool.map(_fetch_met_no_point, unique_coarse))
+    by_coarse = dict(zip(unique_coarse, coarse_results))
+    return [by_coarse[coarse_map[c]] for c in coords]
 
 
 def fetch_forecasts(coords: list[Coord], days: int) -> Forecasts:
-    """Hourly forecasts for every distinct (snapped) coordinate: cached, batched and parallel."""
+    """Hourly forecasts for every distinct (snapped) coordinate: cached, batched, with MET Norway fallback."""
     unique = list(dict.fromkeys(snap(*c) for c in coords))
     ttl = settings.ROUTING["WEATHER_CACHE_SECONDS"]
     result: Forecasts = {}
@@ -96,13 +195,31 @@ def fetch_forecasts(coords: list[Coord], days: int) -> Forecasts:
             missing.append(c)
 
     if missing:
-        chunks = [missing[i : i + BATCH_SIZE] for i in range(0, len(missing), BATCH_SIZE)]
-        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(chunks))) as pool:
-            fetched = list(pool.map(lambda ch: _fetch_chunk(ch, days), chunks))
-        for chunk, data in zip(chunks, fetched):
-            for c, forecast in zip(chunk, data):
-                result[c] = forecast
-                cache.set(f"wx:{days}:{c[0]}:{c[1]}", forecast, ttl)
+        use_fallback = bool(cache.get("open_meteo_rate_limited"))
+        if not use_fallback:
+            chunks = [missing[i : i + BATCH_SIZE] for i in range(0, len(missing), BATCH_SIZE)]
+            try:
+                fetched: list[list[dict[str, Any]]] = []
+                for idx, ch in enumerate(chunks):
+                    if idx > 0:
+                        time.sleep(0.2)
+                    fetched.append(_fetch_chunk(ch, days))
+                for chunk, data in zip(chunks, fetched):
+                    for c, forecast in zip(chunk, data):
+                        result[c] = forecast
+                        cache.set(f"wx:{days}:{c[0]}:{c[1]}", forecast, ttl)
+                return result
+            except WeatherError as exc:
+                if not exc.rate_limited:
+                    raise
+                cooldown = int(min(600, max(60, exc.retry_after or 180)))
+                cache.set("open_meteo_rate_limited", True, cooldown)
+                logger.warning("Open-Meteo rate-limited (429); falling back to MET Norway for %ds", cooldown)
+
+        fallback_data = _fetch_met_no_batch(missing)
+        for c, forecast in zip(missing, fallback_data):
+            result[c] = forecast
+            cache.set(f"wx:{days}:{c[0]}:{c[1]}", forecast, min(ttl, 900))
     return result
 
 
@@ -116,52 +233,8 @@ def _parse_utc_hour(time_str: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-<<<<<<< HEAD
-def _fetch_chunk(chunk: list[tuple[float, float]]) -> list[dict[str, Any]]:
-    lats = ",".join(f"{lat:.4f}" for lat, _ in chunk)
-    lons = ",".join(f"{lon:.4f}" for _, lon in chunk)
-    params = {
-        "latitude": lats,
-        "longitude": lons,
-        "hourly": "wind_speed_10m,wind_gusts_10m,rain,snowfall,temperature_2m,weather_code",
-        "wind_speed_unit": "mph",
-        "precipitation_unit": "inch",
-        "timezone": "UTC",
-        "forecast_days": 10,
-    }
-    try:
-        resp = requests.get(OPEN_METEO_URL, params=params, timeout=20)
-        if not resp.ok:
-            raise WeatherError(f"Open-Meteo returned HTTP {resp.status_code}")
-        payload = resp.json()
-    except requests.RequestException as exc:
-        raise WeatherError(f"Weather service unreachable: {exc}") from exc
-
-    # Single coordinate returns a dict; multiple coordinates return a list of dicts
-    if isinstance(payload, dict):
-        return [payload]
-    if isinstance(payload, list):
-        return payload
-    raise WeatherError("Unexpected response format from Open-Meteo.")
-
-
-def _fetch_open_meteo_batch(coords: list[tuple[float, float]]) -> list[dict[str, Any]]:
-    if not coords:
-        return []
-
-    chunks = [coords[i : i + BATCH_SIZE] for i in range(0, len(coords), BATCH_SIZE)]
-    if len(chunks) == 1:
-        return _fetch_chunk(chunks[0])
-
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as executor:
-        for chunk_res in executor.map(_fetch_chunk, chunks):
-            results.extend(chunk_res)
-    return results
-=======
 def _val(arr: list[Any], idx: int) -> float:
     return float(arr[idx] or 0.0) if idx < len(arr) else 0.0
->>>>>>> 21c67e6bbb75d809c20a116576f10316f3108db5
 
 
 def raw_weather_at(forecast: dict[str, Any], target: datetime) -> tuple[dict[str, Any], bool]:

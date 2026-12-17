@@ -102,9 +102,6 @@ export default function RouteMap({
     };
   }, []);
 
-<<<<<<< HEAD
-  // Play/pause 0-48h animation
-=======
   // ---- new trip: reset slider (derived-state pattern, no effect needed) -------
   const [seenHeatmap, setSeenHeatmap] = useState(heatmap);
   if (heatmap !== seenHeatmap) {
@@ -114,8 +111,6 @@ export default function RouteMap({
   }
 
   // ---- fit the map when a new trip arrives (not on every route click) ----------
-
->>>>>>> 21c67e6bbb75d809c20a116576f10316f3108db5
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !routes?.length) return;
