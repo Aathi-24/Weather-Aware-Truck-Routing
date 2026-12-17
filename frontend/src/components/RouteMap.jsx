@@ -85,9 +85,9 @@ export default function RouteMap({
   // ---- map lifecycle (once) ------------------------------------------------
   useEffect(() => {
     const map = L.map(containerRef.current, { center: [39.8283, -98.5795], zoom: 4, preferCanvas: true });
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-      maxZoom: 19,
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+      attribution: "Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, USGS, Intermap, INCREMENT P, NRCan, Esri Japan, METI, Esri China (Hong Kong), Esri Korea, Esri (Thailand), NGCC, (c) OpenStreetMap contributors, and the GIS User Community",
+      maxZoom: 18,
     }).addTo(map);
 
     routeLayerRef.current = L.layerGroup().addTo(map);
