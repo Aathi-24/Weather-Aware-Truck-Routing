@@ -45,6 +45,7 @@ class RiskEngineTests(TestCase):
         self.assertEqual(classify_rain(0.25), "High")
         self.assertEqual(classify_rain(0.50), "Severe")
         self.assertEqual(classify_rain(1.00), "Severe")
+        self.assertEqual(classify_rain(0.0999), "Low")  # classification must use raw, unrounded values
         self.assertEqual(classify_rain(1.01), "No Travel")
 
         self.assertEqual(classify_snow(0.4), "Low")

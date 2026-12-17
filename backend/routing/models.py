@@ -1,3 +1,1 @@
-from django.db import models
-
-# Create your models here.
+# The service is stateless; there are intentionally no database models.
