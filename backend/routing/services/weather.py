@@ -1,5 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-import math
 from typing import Any
 
 import requests
@@ -24,40 +24,46 @@ def _parse_utc_hour(time_str: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _fetch_chunk(chunk: list[tuple[float, float]]) -> list[dict[str, Any]]:
+    lats = ",".join(f"{lat:.4f}" for lat, _ in chunk)
+    lons = ",".join(f"{lon:.4f}" for _, lon in chunk)
+    params = {
+        "latitude": lats,
+        "longitude": lons,
+        "hourly": "wind_speed_10m,wind_gusts_10m,rain,snowfall,temperature_2m,weather_code",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "timezone": "UTC",
+        "forecast_days": 10,
+    }
+    try:
+        resp = requests.get(OPEN_METEO_URL, params=params, timeout=20)
+        if not resp.ok:
+            raise WeatherError(f"Open-Meteo returned HTTP {resp.status_code}")
+        payload = resp.json()
+    except requests.RequestException as exc:
+        raise WeatherError(f"Weather service unreachable: {exc}") from exc
+
+    # Single coordinate returns a dict; multiple coordinates return a list of dicts
+    if isinstance(payload, dict):
+        return [payload]
+    if isinstance(payload, list):
+        return payload
+    raise WeatherError("Unexpected response format from Open-Meteo.")
+
+
 def _fetch_open_meteo_batch(coords: list[tuple[float, float]]) -> list[dict[str, Any]]:
     if not coords:
         return []
 
+    chunks = [coords[i : i + BATCH_SIZE] for i in range(0, len(coords), BATCH_SIZE)]
+    if len(chunks) == 1:
+        return _fetch_chunk(chunks[0])
+
     results: list[dict[str, Any]] = []
-    for i in range(0, len(coords), BATCH_SIZE):
-        chunk = coords[i : i + BATCH_SIZE]
-        lats = ",".join(f"{lat:.4f}" for lat, _ in chunk)
-        lons = ",".join(f"{lon:.4f}" for _, lon in chunk)
-        params = {
-            "latitude": lats,
-            "longitude": lons,
-            "hourly": "wind_speed_10m,wind_gusts_10m,rain,snowfall,temperature_2m,weather_code",
-            "wind_speed_unit": "mph",
-            "precipitation_unit": "inch",
-            "timezone": "UTC",
-            "forecast_days": 7,
-        }
-        try:
-            resp = requests.get(OPEN_METEO_URL, params=params, timeout=20)
-            if not resp.ok:
-                raise WeatherError(f"Open-Meteo returned HTTP {resp.status_code}")
-            payload = resp.json()
-        except requests.RequestException as exc:
-            raise WeatherError(f"Weather service unreachable: {exc}") from exc
-
-        # Single coordinate returns a dict; multiple coordinates return a list of dicts
-        if isinstance(payload, dict):
-            results.append(payload)
-        elif isinstance(payload, list):
-            results.extend(payload)
-        else:
-            raise WeatherError("Unexpected response format from Open-Meteo.")
-
+    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as executor:
+        for chunk_res in executor.map(_fetch_chunk, chunks):
+            results.extend(chunk_res)
     return results
 
 

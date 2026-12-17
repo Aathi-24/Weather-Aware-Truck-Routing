@@ -32,6 +32,13 @@ export default function RouteMap({
   const [isPlaying, setIsPlaying] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [heatMetric, setHeatMetric] = useState("risk");
+  const [prevHeatmap, setPrevHeatmap] = useState(heatmap);
+
+  if (heatmap !== prevHeatmap) {
+    setPrevHeatmap(heatmap);
+    setForecastHour(0);
+    setIsPlaying(false);
+  }
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -59,12 +66,6 @@ export default function RouteMap({
       mapRef.current = null;
     };
   }, []);
-
-  // Reset forecast hour when new heatmap arrives
-  useEffect(() => {
-    setForecastHour(0);
-    setIsPlaying(false);
-  }, [heatmap]);
 
   // Play/pause 0-48h animation
   useEffect(() => {
